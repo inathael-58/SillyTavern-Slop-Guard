@@ -175,3 +175,34 @@ html.sg-pal :where(.sg_settings, .sg_review) :is(.text_pole, textarea, select, i
     border-color: var(--sg-p-line);
 }
 html.sg-pal :where(.sg_settings, .sg_review) :is(.text_pole, textarea, input)::placeholder { color: var(--sg-p-muted); opacity: 1; }
+
+/* which bots a rule reaches */
+.sg_bot_row { flex-wrap: nowrap; margin-top: 6px; }
+.sg_bot_row > span { flex: 0 0 auto; }
+.sg_bot_row .menu_button { width: auto; margin: 0; padding: 5px 8px; flex: 0 0 auto; }
+.sg_bot_row .menu_button[hidden], .sg_chips[hidden] { display: none; }
+.sg_chips { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0 2px; }
+.sg_chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    min-width: 0;
+    border: 1px solid var(--sg-accent);
+    border-radius: var(--sg-r-ctl);
+    padding: 2px 4px 2px 8px;
+    font-size: 0.9em;
+    overflow-wrap: anywhere;
+}
+.sg_chip_x { cursor: pointer; opacity: 0.7; padding: 4px; }
+.sg_chip_x:hover, .sg_chip_x:focus-visible { opacity: 1; }
+.sg_filter_row { margin-top: 8px; }
+.sg_filter_row > label { flex: 0 0 auto; }
+
+/* bot picker popup */
+.sg_bot_search { width: 100%; box-sizing: border-box; margin: 4px 0 6px; }
+.sg_bot_list { display: flex; flex-direction: column; gap: 2px; max-height: 50vh; overflow-y: auto; }
+.sg_bot_opt { display: flex; align-items: center; gap: 6px; padding: 4px 2px; overflow-wrap: anywhere; }
+.sg_bot_opt[hidden] { display: none; }
+.sg_bot_opt > span { flex: 1 1 auto; min-width: 0; }
+.sg_review .sg_group_title { margin: 12px 0 0; }

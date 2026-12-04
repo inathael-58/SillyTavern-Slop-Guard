@@ -25,6 +25,10 @@
  * while it is not using it. The same goes for replies that keep opening or
  * closing alike, or keep ending on a question: the warning is only sent while
  * that is happening.
+ * A rule can also be tied to some bots (characters) or leave some out: a bot
+ * that is outside a rule's reach is neither edited by it nor shown its
+ * instruction, so a Japanese-period bot can ban Chinese units while a xianxia
+ * bot keeps them.
  * A scan asks the current model to find repeated phrases in the chat and
  * offers them as new rules; the model can also suggest alternatives for a pool.
  */
@@ -34,7 +38,7 @@ import { installThemePalette } from './theme-palette.js';
 const MODULE = 'slop_guard';
 const PROMPT_KEY = 'slop_guard';
 const LOG = '[SlopGuard]';
-const VERSION = '1.3.3'; // keep in sync with manifest.json
+const VERSION = '1.4.0'; // keep in sync with manifest.json
 
 const IN_CHAT = 1; // extension_prompt_types.IN_CHAT
 
@@ -51,6 +55,7 @@ const DEFAULTS = Object.freeze({
     watchWindow: 6, // bot replies looked at for "often" rules and repeated openings/closings
     patternMin: 3, // that many alike openings/closings in the window count as a habit
     patterns: { opening: true, closing: true, question: true },
+    listFilter: 'all', // all | uses | mine — which rules the list shows, relative to the open bot
 });
 
 const SEED_RULES = [
@@ -154,7 +159,25 @@ function makeRule(r = {}) {
         prompt: String(r.prompt ?? ''),
         when: r.when === 'often' ? 'often' : 'always', // when the prompt instruction is sent
         minHits: Math.max(1, Math.round(Number(r.minHits)) || 2), // "often": this many hits in the watch window
+        botMode: BOT_MODES[r.botMode] ? r.botMode : 'all', // all | only | except — which bots the rule reaches
+        bots: parseBots(r.bots), // [{ avatar, name }]; avatar file name is the id, name is for display
     };
+}
+
+/** Which bots a rule reaches; affects both edits and the prompt instruction. */
+const BOT_MODES = {
+    all: 'ทุกบอท',
+    only: 'เฉพาะบอทที่เลือก',
+    except: 'ยกเว้นบอทที่เลือก',
+};
+
+function parseBots(v) {
+    const out = [];
+    for (const b of Array.isArray(v) ? v : []) {
+        const avatar = String(b?.avatar ?? '').trim();
+        if (avatar && !out.some(x => x.avatar === avatar)) out.push({ avatar, name: String(b?.name ?? '') });
+    }
+    return out;
 }
 
 /** A pool is stored as an array; the UI edits it as one alternative per line. */
@@ -223,6 +246,56 @@ function modelMatches(rule, model) {
     const m = String(model ?? '').toLowerCase();
     return wanted.some(w => m.includes(w));
 }
+
+// ---------------------------------------------------------------- bots (characters)
+
+/** The group open now, if any. */
+function openGroup() {
+    const c = ctx();
+    return c.groupId ? c.groups?.find(g => String(g.id) === String(c.groupId)) ?? null : null;
+}
+
+/** Avatar ids of the bots in the open chat: the character, or the group's active members. */
+function currentBots() {
+    const c = ctx();
+    const g = openGroup();
+    if (g) return (g.members ?? []).filter(a => !(g.disabled_members ?? []).includes(a));
+    if (c.groupId) return [];
+    const ch = c.characters?.[c.characterId];
+    return ch?.avatar ? [ch.avatar] : [];
+}
+
+/** In a group, the member about to reply (set just before its prompt is built). */
+let draftedBot = '';
+
+/** The bots the next prompt is written for. */
+const promptBots = () => draftedBot ? [draftedBot] : currentBots();
+
+/** Avatar id of the bot that wrote a message. */
+function botOf(msg) {
+    if (msg?.original_avatar) return String(msg.original_avatar);
+    const c = ctx();
+    if (c.groupId) {
+        const members = openGroup()?.members ?? [];
+        return c.characters?.find(ch => ch.name === msg?.name && members.includes(ch.avatar))?.avatar ?? '';
+    }
+    return c.characters?.[c.characterId]?.avatar ?? '';
+}
+
+/** Display name for an avatar id, from the character list, or the name saved with the rule. */
+function botName(avatar, saved = '') {
+    return ctx().characters?.find(ch => ch.avatar === avatar)?.name || saved || avatar.replace(/\.[a-z]+$/i, '');
+}
+
+/** Does the rule reach this bot? An unknown bot ('') is only outside "only" rules. */
+function botMatches(rule, avatar) {
+    if (rule.botMode === 'all') return true;
+    const listed = !!avatar && rule.bots.some(b => b.avatar === avatar);
+    return rule.botMode === 'only' ? listed : !listed;
+}
+
+/** Does the rule reach any of these bots? With no bot known, only "only" rules are left out. */
+const botMatchesAny = (rule, avatars) => avatars.length ? avatars.some(a => botMatches(rule, a)) : rule.botMode !== 'only';
 
 // ---------------------------------------------------------------- matching
 
@@ -372,8 +445,10 @@ function historyBefore(id, texts = null) {
     return out.reverse();
 }
 
-const removalRules = () => settings().rules.filter(r => r.enabled && (r.mode === 'fix' || r.mode === 'vary') && r.find.trim());
-const flagRules = () => settings().rules.filter(r => r.enabled && r.mode === 'flag' && r.find.trim());
+/** Rules that edit replies written by this bot. */
+const removalRules = avatar => settings().rules.filter(r => r.enabled && (r.mode === 'fix' || r.mode === 'vary') && r.find.trim() && botMatches(r, avatar));
+/** Flag rules that look at replies written by this bot. */
+const flagRules = avatar => settings().rules.filter(r => r.enabled && r.mode === 'flag' && r.find.trim() && botMatches(r, avatar));
 
 // ---------------------------------------------------------------- how often (for "often" rules)
 
@@ -501,10 +576,12 @@ function patternLines(state) {
 
 // ---------------------------------------------------------------- prompt injection
 
-/** Rules whose prompt instruction applies to this model; "often" ones only while their phrase keeps turning up. */
-function promptRules(model, recent) {
-    return settings().rules.filter(r => r.enabled && r.prompt.trim() && modelMatches(r, model)
-        && (r.when !== 'often' || countHits(r, recent) >= r.minHits));
+/** Rules whose instruction reaches this model and these bots, whether or not they are waiting to turn up often. */
+const reachingRules = (model, bots) => settings().rules.filter(r => r.enabled && r.prompt.trim() && modelMatches(r, model) && botMatchesAny(r, bots));
+
+/** Rules whose prompt instruction applies now; "often" ones only while their phrase keeps turning up. */
+function promptRules(model, recent, bots = promptBots()) {
+    return reachingRules(model, bots).filter(r => r.when !== 'often' || countHits(r, recent) >= r.minHits);
 }
 
 function updatePrompt() {
@@ -628,7 +705,7 @@ async function editReply(id, msg) {
     const s = settings();
     const c = ctx();
     const text = msg.mes;
-    let edits = planEdits(text, removalRules(), historyBefore(id));
+    let edits = planEdits(text, removalRules(botOf(msg)), historyBefore(id));
     if (!edits.length) return;
 
     if (s.mode === 'ask') {
@@ -660,14 +737,13 @@ async function editReply(id, msg) {
 async function cleanWholeChat() {
     const c = ctx();
     if (!c.chat?.length) return toast.warn('ยังไม่ได้เปิดแชท');
-    const rules = removalRules();
     const found = [];
     // Go oldest to newest, and let each reply's cooldown see the earlier replies
     // as they will read after cleaning, so alternatives keep rotating.
     const cleaned = new Map();
     c.chat.forEach((m, id) => {
         if (!isBotMessage(m)) return;
-        const edits = planEdits(m.mes, rules, historyBefore(id, cleaned));
+        const edits = planEdits(m.mes, removalRules(botOf(m)), historyBefore(id, cleaned));
         if (!edits.length) return;
         found.push({ id, text: m.mes, edits });
         cleaned.set(id, applyEdits(m.mes, edits));
@@ -690,10 +766,10 @@ async function cleanWholeChat() {
 
 // ---------------------------------------------------------------- flags: point out, rewrite by hand or by AI
 
-/** Matches of flag rules, without overlaps, in text order. */
-function findFlags(text) {
+/** Matches of the flag rules that reach `avatar`, without overlaps, in text order. */
+function findFlags(text, avatar) {
     const hits = [];
-    for (const rule of flagRules()) {
+    for (const rule of flagRules(avatar)) {
         const rx = compile(rule);
         if (!rx) continue;
         for (const m of text.matchAll(rx)) if (m[0]) hits.push({ rule, index: m.index, text: m[0] });
@@ -722,7 +798,7 @@ function contextOf(text, h, pad = 60) {
 async function checkFlags(id) {
     const msg = ctx().chat[id];
     if (!isBotMessage(msg)) return;
-    const hits = findFlags(msg.mes);
+    const hits = findFlags(msg.mes, botOf(msg));
     if (!hits.length) return;
     if (settings().mode === 'ask') return flagPopup(id);
     const what = [...new Set(hits.map(h => h.text))].slice(0, 3).join(', ');
@@ -732,13 +808,20 @@ async function checkFlags(id) {
     });
 }
 
-const FIX_SYSTEM = `You fix fragments that slipped into Thai prose in the wrong language or script.
-For each item you get the sentence around it, with the fragment between ⟦ ⟧.
-Rewrite ONLY the fragment as natural Thai that fits the sentence and keeps its meaning. Keep proper names that are clearly meant to stay as they are.
+const FIX_SYSTEM = `You fix fragments of Thai prose that break a writing rule.
+For each item you get what is wrong after "Problem:", then the sentence around the fragment, with the fragment between ⟦ ⟧.
+Rewrite ONLY the fragment so the problem is gone, as natural Thai that fits the sentence and keeps its meaning. Keep proper names that are clearly meant to stay as they are.
+When the problem is a unit of measure, change the quantity to the unit the rule asks for, with a sensible rounded value (about the same distance, weight or amount), written the way the sentence writes numbers.
 Return ONLY a JSON array of strings, one per item, in the same order.`;
 
+/** What a flag rule wants fixed, for the model: its prompt instruction, or else the usual stray-script problem. */
+const flagProblem = rule => rule.prompt.trim() || 'a word in the wrong language or script slipped in; write it in Thai';
+
 async function aiRewrite(text, hits) {
-    const items = hits.map((h, i) => { const x = contextOf(text, h); return `${i + 1}. ${x.before}⟦${h.text}⟧${x.after}`; });
+    const items = hits.map((h, i) => {
+        const x = contextOf(text, h);
+        return `${i + 1}. Problem: ${flagProblem(h.rule)}\n   ${x.before}⟦${h.text}⟧${x.after}`;
+    });
     const raw = await ctx().generateRaw({
         systemPrompt: FIX_SYSTEM,
         prompt: `${items.join('\n')}\n\nReturn the JSON array of ${hits.length} strings now.`,
@@ -753,7 +836,7 @@ async function flagPopup(id) {
     const msg = c.chat?.[id];
     if (!isBotMessage(msg)) return;
     const text = msg.mes;
-    const hits = findFlags(text);
+    const hits = findFlags(text, botOf(msg));
     if (!hits.length) return toast.ok('ไม่เจอจุดที่ต้องเช็กแล้ว');
 
     const root = document.createElement('div');
@@ -818,6 +901,22 @@ function lastBotId() {
 
 // ---------------------------------------------------------------- ready-made rules
 
+// Units of measure by period. A bot set in one period gets a flag rule that catches the
+// other periods' units next to a number, and an instruction listing the units to use (the
+// same text tells the AI fix what to convert to). Units must follow a number so that Thai
+// words sharing the sound (ลี้ลับ, รถสามคัน, ร้อยโท) are left alone; units whose Thai
+// spelling is too common a word (คัน, โท, นิ้ว) are not looked for at all.
+const NUMBER_RX = '(?:[0-9๐-๙]+(?:[.,][0-9๐-๙]+)*|ครึ่ง|หนึ่ง|สอง|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ|ยี่|เอ็ด|ร้อย|พัน|หมื่น|แสน|ล้าน|หลาย|กี่)+'; // ห้าสิบ, หลายร้อย: the whole number
+const UNIT_RX = {
+    cn: ['ลี้', 'จั้ง', 'ฉื่อ', 'เชียะ', 'ชุ่น', 'ชั่ง(?!ใจ|น้ำหนัก)', 'จิน(?!ต)', 'ตำลึง', 'เฉียน', 'อีแปะ', 'เหวิน', 'โต่ว'],
+    jp: ['ริ(?![มบนด]|ว(?!่))', 'โช(?![คว์ห])', 'เคน', 'ชาคุ', 'ชะคุ', 'ซุน', 'คันเมะ', 'มนเมะ', 'มอนเมะ', 'มงเมะ', 'โคกุ', 'โคคุ', 'เรียว', 'มง(?!คล|กุ)', 'โคบัง'],
+    metric: ['กิโลเมตร', 'เซนติเมตร', 'มิลลิเมตร', 'เมตร', 'กม\\.', 'ซม\\.', 'มม\\.', 'กิโลกรัม', 'มิลลิกรัม', 'กรัม', 'กก\\.',
+        'มิลลิลิตร', 'ลิตร', 'กิโล', 'ตัน(?!ใจ)', 'km\\b', 'cm\\b', 'mm\\b', 'kg\\b'],
+    imperial: ['ไมล์', 'ฟุต', 'หลา(?![ยน])', 'ปอนด์', 'ออนซ์', 'แกลลอน'],
+};
+const unitFind = kinds => `/${NUMBER_RX}[ \\t]*(?:${kinds.flatMap(k => UNIT_RX[k]).join('|')})/`;
+const UNIT_GROUP = 'หน่วยวัดตามยุค';
+
 const PRESETS = [
     {
         title: 'ไม่ใช่… แต่…',
@@ -843,7 +942,7 @@ const PRESETS = [
     },
     {
         title: 'อักษรต่างภาษาหลุด',
-        desc: 'อักษรจีน ญี่ปุ่น เกาหลี หรือรัสเซียโผล่กลางข้อความ แจ้งให้แก้เองหรือให้ AI แก้ อย่าใช้กับบอทที่ตั้งใจใช้อักษรพวกนี้',
+        desc: 'อักษรจีน ญี่ปุ่น เกาหลี หรือรัสเซียโผล่กลางข้อความ แจ้งให้แก้เองหรือให้ AI แก้ ถ้ามีบอทที่ตั้งใจใช้อักษรพวกนี้ ตั้งช่องบอทของกฎเป็น "ยกเว้นบอทที่เลือก"',
         rule: { find: '/[\\u3040-\\u30ff\\u3400-\\u4dbf\\u4e00-\\u9fff\\uf900-\\ufaff\\uac00-\\ud7af\\u0400-\\u04ff]+/', mode: 'flag', when: 'often', minHits: 1,
             prompt: 'เขียนเป็นภาษาไทยทั้งหมด ห้ามมีอักษรภาษาอื่นปน' },
     },
@@ -852,29 +951,77 @@ const PRESETS = [
         desc: 'คำอังกฤษที่อยู่ระหว่างคำไทย แจ้งให้แก้ ชื่อเฉพาะหรือศัพท์ที่ตั้งใจใช้จะโดนด้วย',
         rule: { find: '/(?<=[\\u0E00-\\u0E7F][ \\t]?)[A-Za-z][A-Za-z\'’-]{2,}(?:[ \\t]+[A-Za-z][A-Za-z\'’-]*)*(?=[ \\t]?[\\u0E00-\\u0E7F])/', mode: 'flag' },
     },
+    {
+        group: UNIT_GROUP,
+        perBot: true,
+        title: 'ใช้หน่วยจีนโบราณ',
+        desc: 'สำหรับบอทจีนโบราณ เซียนเซีย กำลังภายใน แจ้งเมื่อเจอหน่วยญี่ปุ่น เมตริก หรือไมล์ ฟุต ปอนด์ ตามหลังตัวเลข ให้ AI แปลงเป็นลี้ ฉื่อ ชั่ง ตำลึง',
+        rule: { find: unitFind(['jp', 'metric', 'imperial']), mode: 'flag',
+            prompt: 'เรื่องนี้ใช้หน่วยวัดจีนโบราณ: ระยะทาง ลี้ (≈500 ม.) · ความยาว จั้ง (≈3.3 ม.) ฉื่อ (≈33 ซม.) ชุ่น (≈3.3 ซม.) · น้ำหนัก ชั่ง (≈600 กรัม) ตำลึง (≈37 กรัม) · ปริมาตร โต่ว (≈10 ลิตร) · เงิน ตำลึงเงิน ตำลึงทอง อีแปะ ไม่ใช้หน่วยญี่ปุ่นหรือหน่วยสมัยใหม่' },
+    },
+    {
+        group: UNIT_GROUP,
+        perBot: true,
+        title: 'ใช้หน่วยญี่ปุ่นโบราณ',
+        desc: 'สำหรับบอทญี่ปุ่นยุคเอโดะหรือก่อนนั้น แจ้งเมื่อเจอหน่วยจีน เมตริก หรือไมล์ ฟุต ปอนด์ ตามหลังตัวเลข ให้ AI แปลงเป็นริ ชาคุ คันเมะ เรียว',
+        rule: { find: unitFind(['cn', 'metric', 'imperial']), mode: 'flag',
+            prompt: 'เรื่องนี้ใช้หน่วยวัดญี่ปุ่นโบราณ: ระยะทาง ริ (≈3.9 กม.) · ความยาว เคน (≈1.8 ม.) ชาคุ (≈30 ซม.) ซุน (≈3 ซม.) · น้ำหนัก คันเมะ (≈3.75 กก.) มนเมะ (≈3.75 กรัม) · ปริมาตร โคกุ (≈180 ลิตร) · เงิน เรียว มง ไม่ใช้หน่วยจีนหรือหน่วยสมัยใหม่' },
+    },
+    {
+        group: UNIT_GROUP,
+        perBot: true,
+        title: 'ใช้หน่วยเมตริก',
+        desc: 'สำหรับบอทยุคปัจจุบันหรือแฟนตาซีที่อยากได้หน่วยที่คนอ่านคุ้น แจ้งเมื่อเจอหน่วยจีน ญี่ปุ่น หรือไมล์ ฟุต ปอนด์ ตามหลังตัวเลข ให้ AI แปลงเป็นเมตร กิโลกรัม ลิตร',
+        rule: { find: unitFind(['cn', 'jp', 'imperial']), mode: 'flag',
+            prompt: 'เรื่องนี้ใช้หน่วยเมตริก: เมตร กิโลเมตร เซนติเมตร กรัม กิโลกรัม ลิตร ไม่ใช้หน่วยจีนโบราณ ญี่ปุ่นโบราณ หรือไมล์ ฟุต ปอนด์' },
+    },
 ];
+
+/** What adding a preset would do now: add it, add the open bots to the rule already there, or nothing. */
+function presetState(p, rules, bots) {
+    const existing = rules.find(r => r.find === p.rule.find);
+    if (!p.perBot) return existing ? { can: false, badge: 'มีแล้ว' } : { can: true, badge: MODES[p.rule.mode].label };
+    if (!bots.length) return { can: false, badge: 'เปิดแชทก่อน' };
+    // One period per bot: two would flag each other's units.
+    const other = PRESETS.find(q => q !== p && q.group === p.group
+        && rules.some(r => r.find === q.rule.find && r.botMode === 'only' && r.bots.some(b => bots.includes(b.avatar))));
+    if (other) return { can: false, badge: `ใช้${other.title.replace(/^ใช้/, '')}อยู่` };
+    if (!existing) return { can: true, badge: MODES[p.rule.mode].label };
+    if (existing.botMode !== 'only' || bots.every(a => existing.bots.some(b => b.avatar === a))) return { can: false, badge: 'มีแล้ว' };
+    return { can: true, badge: 'เพิ่มบอทนี้', existing };
+}
 
 async function presetPopup() {
     const c = ctx();
     const s = settings();
-    const have = new Set(s.rules.map(r => r.find));
+    const bots = currentBots();
+    const names = bots.map(a => botName(a)).join(', ');
+    const states = PRESETS.map(p => presetState(p, s.rules, bots));
+    const card = i => {
+        const p = PRESETS[i], st = states[i];
+        return `
+        <label class="sg_review_rule${st.can ? '' : ' sg_off'}">
+            <div class="sg_review_head">
+                <input type="checkbox" data-i="${i}"${st.can ? '' : ' disabled'}>
+                <b>${esc(p.title)}</b>
+                <span class="sg_badge">${esc(st.badge)}</span>
+            </div>
+            <small class="sg_note">${esc(p.desc)}</small>
+        </label>`;
+    };
+    const plain = PRESETS.map((p, i) => p.group ? '' : card(i)).join('');
+    const units = PRESETS.map((p, i) => p.group === UNIT_GROUP ? card(i) : '').join('');
     const root = document.createElement('div');
     root.className = 'sg_review';
     root.innerHTML = `
         <h3>กฎสำเร็จรูป</h3>
         <small class="sg_note">ติ๊กกฎที่จะเพิ่ม เพิ่มแล้วแก้ต่อได้ในรายการกฎ</small>
-        ${PRESETS.map((p, i) => {
-            const added = have.has(p.rule.find);
-            return `
-        <label class="sg_review_rule${added ? ' sg_off' : ''}">
-            <div class="sg_review_head">
-                <input type="checkbox" data-i="${i}"${added ? ' disabled' : ''}>
-                <b>${esc(p.title)}</b>
-                <span class="sg_badge">${added ? 'มีแล้ว' : MODES[p.rule.mode].label}</span>
-            </div>
-            <small class="sg_note">${esc(p.desc)}</small>
-        </label>`;
-        }).join('')}`;
+        ${plain}
+        <h4 class="sg_group_title">${UNIT_GROUP}</h4>
+        <small class="sg_note">${bots.length
+            ? `ใช้กับ <b>${esc(names)}</b> เท่านั้น (เลือกได้ยุคเดียวต่อบอท) ถ้ามีกฎนี้กับบอทอื่นอยู่แล้ว จะเพิ่มบอทนี้เข้าไปในกฎเดิม`
+            : 'เปิดแชทของบอทที่จะใช้ก่อน กฎกลุ่มนี้ผูกกับบอทที่เปิดอยู่'}</small>
+        ${units}`;
     const result = await c.callGenericPopup(root, c.POPUP_TYPE.CONFIRM, '', {
         okButton: 'เพิ่ม',
         cancelButton: 'ยกเลิก',
@@ -882,9 +1029,14 @@ async function presetPopup() {
         allowVerticalScrolling: true,
     });
     if (result !== c.POPUP_RESULT.AFFIRMATIVE) return;
-    const picked = [...root.querySelectorAll('input[data-i]:checked')].map(x => PRESETS[Number(x.dataset.i)]);
+    const picked = [...root.querySelectorAll('input[data-i]:checked')].map(x => Number(x.dataset.i));
     if (!picked.length) return;
-    for (const p of picked.reverse()) s.rules.unshift(makeRule({ name: p.title, ...p.rule }));
+    const tagged = bots.map(avatar => ({ avatar, name: botName(avatar) }));
+    for (const i of picked.reverse()) {
+        const p = PRESETS[i], st = states[i];
+        if (st.existing) st.existing.bots = parseBots([...st.existing.bots, ...tagged]);
+        else s.rules.unshift(makeRule({ name: p.title, ...p.rule, ...(p.perBot ? { botMode: 'only', bots: tagged } : {}) }));
+    }
     save();
     renderRules();
     toast.ok(`เพิ่ม ${picked.length} กฎ`);
@@ -1267,7 +1419,7 @@ function renderSettings() {
                     <input type="number" id="sg_cooldown" class="text_pole sg_num" min="1" max="100">
                     <span>ข้อความ</span>
                 </div>
-                <label class="checkbox_label"><input type="checkbox" id="sg_inject"> ใส่กฎลงใน prompt (เฉพาะกฎของโมเดลที่ใช้อยู่)</label>
+                <label class="checkbox_label"><input type="checkbox" id="sg_inject"> ใส่กฎลงใน prompt (เฉพาะกฎของโมเดลและบอทที่ใช้อยู่)</label>
                 <div class="sg_row">
                     <label for="sg_depth">depth</label>
                     <input type="number" id="sg_depth" class="text_pole sg_num" min="0" max="100">
@@ -1309,7 +1461,11 @@ function renderSettings() {
                     <span>ข้อความ</span>
                     <label class="checkbox_label"><input type="checkbox" id="sg_scan_same"> เฉพาะที่โมเดลเดียวกันเขียน</label>
                 </div>
-                <small class="sg_note">แต่ละกฎเลือกวิธีจัดการเอง: <b>แก้คำผิด</b> ลบหรือแทนที่ทุกครั้ง · <b>หลากคำ</b> สุ่มคำจากคลังมาแทนเมื่อใช้ซ้ำ · <b>แจ้งเตือน</b> ชี้จุดให้แก้เองหรือให้ AI แก้ · <b>แค่ prompt</b> ไม่แก้ข้อความ · ช่อง "หา" ใส่วลีตรงๆ หรือ <code>/regex/</code> · การแก้ข้อความใช้กับทุกโมเดล ช่องโมเดลมีผลแค่กับกฎใน prompt</small>
+                <small class="sg_note">แต่ละกฎเลือกวิธีจัดการเอง: <b>แก้คำผิด</b> ลบหรือแทนที่ทุกครั้ง · <b>หลากคำ</b> สุ่มคำจากคลังมาแทนเมื่อใช้ซ้ำ · <b>แจ้งเตือน</b> ชี้จุดให้แก้เองหรือให้ AI แก้ · <b>แค่ prompt</b> ไม่แก้ข้อความ · ช่อง "หา" ใส่วลีตรงๆ หรือ <code>/regex/</code> · ช่องบอทมีผลกับทั้งการแก้ข้อความและกฎใน prompt ส่วนช่องโมเดลมีผลแค่กับกฎใน prompt</small>
+                <div class="sg_row sg_filter_row">
+                    <label for="sg_list_filter">แสดง</label>
+                    <select id="sg_list_filter" class="text_pole">${Object.entries(LIST_FILTERS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select>
+                </div>
                 <div id="sg_rules" class="sg_rules"></div>
             </div>
         </div>
@@ -1332,8 +1488,12 @@ function renderSettings() {
     $id('sg_scan_count').addEventListener('change', e => { s.scanCount = Math.max(5, Number(e.target.value) || 30); save(); });
     $id('sg_cooldown').addEventListener('change', e => { s.cooldown = Math.max(1, Number(e.target.value) || DEFAULTS.cooldown); e.target.value = String(s.cooldown); save(); renderRules(); });
 
+    $id('sg_list_filter').addEventListener('change', e => { s.listFilter = e.target.value; save(); renderRules(); });
     $id('sg_add').addEventListener('click', () => {
-        s.rules.unshift(makeRule());
+        // While the list shows only this bot's rules, a new rule starts out tied to this bot.
+        const bots = currentBots();
+        const mine = s.listFilter === 'mine' && bots.length;
+        s.rules.unshift(makeRule(mine ? { botMode: 'only', bots: bots.map(avatar => ({ avatar, name: botName(avatar) })) } : {}));
         save();
         renderRules();
         $id('sg_rules').querySelector('.sg_f_find')?.focus();
@@ -1374,13 +1534,15 @@ function syncModelLine() {
     if (!el) return;
     const s = settings();
     const model = currentModel();
+    const bots = currentBots();
     const recent = recentReplies(Math.max(1, Number(s.watchWindow) || DEFAULTS.watchWindow));
-    const mine = s.rules.filter(r => r.enabled && r.prompt.trim() && modelMatches(r, model));
-    const active = promptRules(model, recent).length;
+    const mine = reachingRules(model, bots);
+    const active = promptRules(model, recent, bots).length;
     const waiting = mine.length - active;
+    const who = bots.length ? ` · บอท: ${bots.map(a => botName(a)).join(', ')}` : '';
     el.textContent = model
-        ? `โมเดลตอนนี้: ${model} · กฎใน prompt ที่ใส่อยู่ ${active} ข้อ${waiting ? ` (อีก ${waiting} ข้อรอให้เจอบ่อยก่อน)` : ''}`
-        : 'ยังไม่ได้เชื่อมต่อโมเดล';
+        ? `โมเดลตอนนี้: ${model}${who} · กฎใน prompt ที่ใส่อยู่ ${active} ข้อ${waiting ? ` (อีก ${waiting} ข้อรอให้เจอบ่อยก่อน)` : ''}`
+        : `ยังไม่ได้เชื่อมต่อโมเดล${who}`;
 
     const pl = $id('sg_pattern_line');
     if (!pl) return;
@@ -1406,19 +1568,88 @@ function ruleHint(rule) {
         if (n < want) return `คลังมี ${n} คำ ถ้าคำนี้โผล่บ่อย คำในคลังจะวนกลับมาก่อนหมดคูลดาวน์ ควรมีอย่างน้อย ${want} คำ`;
     }
     if (rule.mode === 'prompt' && !rule.prompt.trim()) return 'ยังไม่ได้เขียนกฎใน prompt กฎนี้เลยยังไม่ทำอะไร';
+    if (rule.botMode === 'only' && !rule.bots.length) return 'ยังไม่ได้เลือกบอท กฎนี้เลยยังไม่ใช้กับบอทไหน กด + เพื่อเลือก';
     return '';
+}
+
+/** Which rules the list shows: all, those reaching the open bot, or those tied to it. */
+const LIST_FILTERS = {
+    all: 'ทุกกฎ',
+    uses: 'กฎที่บอทนี้ใช้',
+    mine: 'กฎเฉพาะบอทนี้',
+};
+
+function listedRules() {
+    const s = settings();
+    const bots = currentBots();
+    if (s.listFilter === 'uses') return s.rules.filter(r => botMatchesAny(r, bots));
+    if (s.listFilter === 'mine') return s.rules.filter(r => r.botMode === 'only' && bots.some(a => r.bots.some(b => b.avatar === a)));
+    return s.rules;
+}
+
+/** The bot chips under a rule's bot picker. */
+function botChipsHtml(rule) {
+    return rule.bots.map(b => `<span class="sg_chip" data-avatar="${esc(b.avatar)}">${esc(botName(b.avatar, b.name))}<i class="fa-solid fa-xmark sg_chip_x" title="เอาบอทนี้ออก" role="button" tabindex="0"></i></span>`).join('');
+}
+
+/** Lets the user tick bots for a rule; the open chat's bots come first. Resolves to the new list, or null. */
+async function pickBots(rule) {
+    const c = ctx();
+    const open = currentBots();
+    const chosen = new Set(rule.bots.map(b => b.avatar));
+    const all = [...(c.characters ?? [])].filter(ch => ch?.avatar);
+    const rank = ch => open.includes(ch.avatar) ? 0 : chosen.has(ch.avatar) ? 1 : 2;
+    all.sort((a, b) => rank(a) - rank(b) || String(a.name).localeCompare(String(b.name), 'th'));
+    // Bots saved on the rule that are no longer in the character list stay pickable, so they can be removed.
+    const gone = rule.bots.filter(b => !all.some(ch => ch.avatar === b.avatar));
+    const rows = [...gone.map(b => ({ avatar: b.avatar, name: b.name || b.avatar, note: 'ไม่พบในรายชื่อแล้ว' })),
+        ...all.map(ch => ({ avatar: ch.avatar, name: ch.name, note: open.includes(ch.avatar) ? 'เปิดอยู่' : '' }))];
+    const root = document.createElement('div');
+    root.className = 'sg_review';
+    root.innerHTML = `
+        <h3>เลือกบอทของกฎนี้</h3>
+        <small class="sg_note">${rule.botMode === 'except' ? 'บอทที่ติ๊กจะไม่โดนกฎนี้' : 'กฎนี้จะใช้กับบอทที่ติ๊กเท่านั้น'} ทั้งการแก้ข้อความและกฎใน prompt</small>
+        <input type="search" class="text_pole sg_bot_search" placeholder="ค้นหาชื่อบอท">
+        <div class="sg_bot_list">${rows.map(r => `
+            <label class="checkbox_label sg_bot_opt" data-name="${esc(String(r.name).toLowerCase())}">
+                <input type="checkbox" value="${esc(r.avatar)}"${chosen.has(r.avatar) ? ' checked' : ''}>
+                <span>${esc(r.name)}</span>${r.note ? `<small class="sg_badge">${esc(r.note)}</small>` : ''}
+            </label>`).join('') || '<small class="sg_note">ยังไม่มีบอท</small>'}</div>`;
+    const search = root.querySelector('.sg_bot_search');
+    search.addEventListener('input', () => {
+        const q = search.value.trim().toLowerCase();
+        root.querySelectorAll('.sg_bot_opt').forEach(el => { el.hidden = !!q && !el.dataset.name.includes(q); });
+    });
+    const result = await c.callGenericPopup(root, c.POPUP_TYPE.CONFIRM, '', {
+        okButton: 'ใช้',
+        cancelButton: 'ยกเลิก',
+        allowVerticalScrolling: true,
+    });
+    if (result !== c.POPUP_RESULT.AFFIRMATIVE) return null;
+    return [...root.querySelectorAll('.sg_bot_opt input:checked')].map(x => {
+        const row = rows.find(r => r.avatar === x.value);
+        return { avatar: x.value, name: row?.name ?? '' };
+    });
 }
 
 function renderRules() {
     const box = $id('sg_rules');
     if (!box) return;
     const s = settings();
+    const filter = $id('sg_list_filter');
+    if (filter) filter.value = LIST_FILTERS[s.listFilter] ? s.listFilter : 'all';
     if (!s.rules.length) {
         box.innerHTML = '<small class="sg_note">ยังไม่มีกฎ</small>';
         syncModelLine();
         return;
     }
-    box.innerHTML = s.rules.map(r => `
+    const shown = listedRules();
+    if (!shown.length) {
+        box.innerHTML = `<small class="sg_note">${currentBots().length ? 'บอทนี้ยังไม่มีกฎเฉพาะ กด เพิ่มกฎ หรือเลือก แสดง: ทุกกฎ' : 'ยังไม่ได้เปิดแชท เลือก แสดง: ทุกกฎ เพื่อดูกฎทั้งหมด'}</small>`;
+        syncModelLine();
+        return;
+    }
+    box.innerHTML = shown.map(r => `
         <div class="sg_rule sg_moded sg_mode_${r.mode}${r.enabled ? '' : ' sg_off'}" data-id="${esc(r.id)}">
             ${r.name ? `<b class="sg_rule_name">${esc(r.name)}</b>` : ''}
             <div class="sg_rule_head">
@@ -1427,6 +1658,12 @@ function renderRules() {
                 <div class="menu_button fa-solid fa-trash-can sg_f_delete" title="ลบกฎ"></div>
             </div>
             ${modePickerHtml(`sg_m_${r.id}`, r.mode)}
+            <div class="sg_row sg_bot_row">
+                <span>บอท</span>
+                <select class="text_pole sg_f_botmode" title="บอทที่กฎนี้ใช้ด้วย ทั้งการแก้ข้อความและกฎใน prompt">${Object.entries(BOT_MODES).map(([k, v]) => `<option value="${k}"${k === r.botMode ? ' selected' : ''}>${v}</option>`).join('')}</select>
+                <div class="menu_button fa-solid fa-user-plus sg_f_botpick" title="เลือกบอท"${r.botMode === 'all' ? ' hidden' : ''}></div>
+            </div>
+            <div class="sg_chips"${r.botMode === 'all' || !r.bots.length ? ' hidden' : ''}>${botChipsHtml(r)}</div>
             <small class="sg_note sg_rule_hint"${ruleHint(r) ? '' : ' hidden'}>${esc(ruleHint(r))}</small>
             <div class="sg_only_fix">
                 <input type="text" class="text_pole sg_f_replace" placeholder="แทนด้วย (ว่าง = ลบทิ้ง)" value="${esc(r.replace)}">
@@ -1484,6 +1721,36 @@ function renderRules() {
             refreshHint();
             save();
         });
+        const chips = el.querySelector('.sg_chips');
+        const pickBtn = el.querySelector('.sg_f_botpick');
+        const syncBots = () => {
+            chips.innerHTML = botChipsHtml(rule);
+            chips.hidden = rule.botMode === 'all' || !rule.bots.length;
+            pickBtn.hidden = rule.botMode === 'all';
+            refreshHint();
+            save();
+            syncModelLine();
+        };
+        el.querySelector('.sg_f_botmode').addEventListener('change', async e => {
+            rule.botMode = e.target.value;
+            // Picking "only" or "except" with nobody chosen yet starts from the open chat's bots.
+            if (rule.botMode !== 'all' && !rule.bots.length) rule.bots = currentBots().map(avatar => ({ avatar, name: botName(avatar) }));
+            syncBots();
+        });
+        pickBtn.addEventListener('click', async () => {
+            const list = await pickBots(rule);
+            if (!list) return;
+            rule.bots = parseBots(list);
+            syncBots();
+        });
+        chips.addEventListener('click', e => {
+            const x = e.target.closest('.sg_chip_x');
+            if (!x) return;
+            const avatar = x.parentElement.dataset.avatar;
+            rule.bots = rule.bots.filter(b => b.avatar !== avatar);
+            syncBots();
+        });
+        chips.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.closest('.sg_chip_x')) { e.preventDefault(); e.target.click(); } });
         el.querySelector('.sg_f_suggest').addEventListener('click', e => suggestPool(rule, e.currentTarget));
         el.querySelector('.sg_f_delete').addEventListener('click', () => {
             s.rules = s.rules.filter(r => r !== rule);
@@ -1611,7 +1878,20 @@ function start() {
     // Re-check the model right before every prompt is built: the model can be
     // switched from many places (connection profiles, slash commands, ...).
     eventSource.on(E.GENERATION_STARTED, () => updatePrompt());
-    eventSource.on(E.CHAT_CHANGED, () => { updatePrompt(); checkForNewVersion(); });
+    eventSource.on(E.CHAT_CHANGED, () => {
+        draftedBot = '';
+        updatePrompt();
+        if (settings().listFilter !== 'all') renderRules();
+        checkForNewVersion();
+    });
+    // In a group, the member about to reply is known just before its prompt is built:
+    // only the rules that reach that member go in. Every group reply (swipes and
+    // continues included) is drafted first, so the last drafted member is kept until
+    // the next one rather than cleared between replies.
+    if (E.GROUP_MEMBER_DRAFTED) eventSource.on(E.GROUP_MEMBER_DRAFTED, chId => {
+        draftedBot = ctx().characters?.[chId]?.avatar ?? '';
+        updatePrompt();
+    });
     for (const ev of [E.MESSAGE_EDITED, E.MESSAGE_DELETED, E.MESSAGE_SWIPED]) if (ev) eventSource.on(ev, () => updatePrompt());
     if (E.CHATCOMPLETION_MODEL_CHANGED) eventSource.on(E.CHATCOMPLETION_MODEL_CHANGED, () => { updatePrompt(); syncModelLine(); });
     if (E.ONLINE_STATUS_CHANGED) eventSource.on(E.ONLINE_STATUS_CHANGED, () => { updatePrompt(); syncModelLine(); });
